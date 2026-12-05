@@ -47,14 +47,20 @@ or it won't line up with the banner.
 
 ### Logo effects
 
-- **Style → Invert what's behind**: the logo shows the inverse of the background behind it,
-  so it stands out on any image.
-- **Glow**: a soft shadow around the logo (the same layered glow as the name on
-  [tmasha.github.io](https://tmasha.github.io)). *Auto* picks black behind a light logo and
-  white behind a dark one; or choose black or white. *Size* and *Strength* adjust it.
-- **Opacity**: fade the logo.
+The panel on the right styles the logo so it reads well over any background:
 
-The glow carries across the edge of the profile picture into the banner, so it stays seamless.
+- **Logo → Style**: *Invert what's behind* makes the logo show the inverse of the background
+  behind it. **Opacity** fades the logo.
+- **Outline**: a line around the logo's shape. Choose its **Colour**, **Thickness**,
+  **Softness** (blur) and **Opacity**.
+- **Glow**: a soft shadow around the logo (the same layered glow as the name on
+  [tmasha.github.io](https://tmasha.github.io)). Choose its **Colour**, **Size**, **Strength** and
+  **Drop** (how far it falls downwards).
+- **Colour**: *Auto* picks black around a light logo and white around a dark one; or choose
+  *Black*, *White*, or any colour with **Pick…**.
+
+Thickness and sizes are in banner pixels. Outline and glow carry across the edge of the profile
+picture into the banner, so it stays seamless.
 
 ### Options
 

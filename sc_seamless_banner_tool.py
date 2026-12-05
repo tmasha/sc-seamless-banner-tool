@@ -22,7 +22,7 @@ import os
 from math import ceil, floor
 import sys
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, ttk
 
 try:
     from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageTk
@@ -90,10 +90,26 @@ class Layer:
         # Effects (used for the logo).
         self.blend = "normal"        # "normal" or "invert" (inverts what's behind)
         self.opacity = 1.0
-        self.glow = "off"            # "off", "auto", "black" or "white"
-        self.glow_size = 1.0
+        # Colour modes: "auto", "black", "white" or "custom" (then *_custom is used);
+        # *_rgb is the resolved colour, set by the app before rendering.
+        self.glow_on = False
+        self.glow_mode = "auto"
+        self.glow_custom = (255, 85, 0)
+        self.glow_size = 1.0         # scales the blur of every shadow
         self.glow_strength = 1.0
-        self.glow_rgb = (0, 0, 0)    # resolved colour, set by the app before rendering
+        self.glow_drop = 1.0         # scales how far the shadows fall downwards
+        self.glow_rgb = (0, 0, 0)
+        self.outline_on = False
+        self.outline_mode = "auto"
+        self.outline_custom = (255, 85, 0)
+        self.outline_width = 6.0     # banner pixels
+        self.outline_softness = 0.0  # banner pixels of blur on the outline
+        self.outline_opacity = 1.0
+        self.outline_rgb = (0, 0, 0)
+
+    @property
+    def has_effects(self):
+        return self.glow_on or (self.outline_on and self.outline_width > 0)
 
     def source_for(self, out_per_src):
         """A copy of the image shrunk by a power of two that still has at least
@@ -111,9 +127,15 @@ class Layer:
             level += 1
         return self._mips[level]
 
-    def glow_reach(self):
-        """How far the glow reaches past the logo, in banner pixels."""
-        return max(abs(dy) + 3 * blur / 2.0 for dy, blur, _ in GLOW_STACK) * self.glow_size
+    def effects_reach(self):
+        """How far the outline and glow reach past the logo, in banner pixels."""
+        reach = 0.0
+        if self.outline_on:
+            reach += self.outline_width + 1.5 * self.outline_softness
+        if self.glow_on:
+            reach += max(abs(dy) * self.glow_drop + 1.5 * blur
+                         for dy, blur, _ in GLOW_STACK) * self.glow_size
+        return reach
 
     def mean_luminance(self):
         """Average brightness (0-255) of the visible pixels of the image."""
@@ -200,17 +222,41 @@ def _scale_alpha(mask, factor):
 
 
 def _blur(mask, sigma, quick):
-    """Gaussian blur; when quick, large blurs run on a shrunk copy (a soft glow
-    looks the same, and it is many times faster)."""
+    """Gaussian blur. Large blurs run on a shrunk copy: a soft glow looks the
+    same and it is many times faster. Quick (preview) shrinks further."""
     if sigma <= 0.3:
         return mask
-    step = int(sigma / 2.5) if quick else 1
+    step = int(sigma / (2.5 if quick else 6.0))
     if step < 2:
         return mask.filter(ImageFilter.GaussianBlur(sigma))
     w, h = mask.size
     small = mask.resize((max(1, w // step), max(1, h // step)), BILINEAR)
     small = small.filter(ImageFilter.GaussianBlur(sigma / step))
     return small.resize((w, h), BILINEAR)
+
+
+# Threshold for growing a shape with a blur: a straight edge blurred with
+# sigma = r / 2 falls to about 2.3% (6/255) at distance r from the edge.
+_GROW_LUT = [255 if v >= 6 else v * 42 for v in range(256)]
+
+
+def _grow(mask, radius):
+    """Grow (dilate) a shape by `radius` pixels with round corners. Done in a
+    few blur-and-threshold steps so thin strokes grow as much as thick ones."""
+    if radius < 0.5:
+        return mask
+    steps = max(1, min(4, int(ceil(radius / 4.0))))
+    for _ in range(steps):
+        grown = mask.filter(ImageFilter.GaussianBlur(radius / steps / 2.0)).point(_GROW_LUT)
+        mask = ImageChops.lighter(mask, grown)
+    return mask
+
+
+def _solid(mask, rgb, factor):
+    """An RGBA image of colour `rgb` with `mask` (scaled by factor) as alpha."""
+    im = Image.new("RGBA", mask.size, rgb + (0,))
+    im.putalpha(_scale_alpha(mask, factor))
+    return im
 
 
 def _make_glow(alpha, layer, f, quick):
@@ -220,7 +266,7 @@ def _make_glow(alpha, layer, f, quick):
     total = None
     for dy, blur, strength in GLOW_STACK:
         m = alpha
-        shift = int(round(dy * k))
+        shift = int(round(dy * layer.glow_drop * k))
         if shift:
             m = Image.new("L", alpha.size, 0)
             m.paste(alpha, (0, shift))
@@ -253,10 +299,10 @@ def render(layers, region, out_w, out_h, fill=(0, 0, 0, 0), resample=LANCZOS,
     for layer in layers:
         if layer is None:
             continue
-        if layer.glow != "off":
+        if layer.has_effects:
             # Include the parts of the logo just outside the region, so their
-            # glow still reaches into it (keeps the avatar seamless).
-            m = int(ceil(layer.glow_reach() * f)) + 2
+            # outline and glow still reach into it (keeps the avatar seamless).
+            m = int(ceil(layer.effects_reach() * f)) + 2
             padded = (rx - m / f, ry - m / f, rw + 2 * m / f, rh + 2 * m / f)
             placed = _place(layer, padded, out_w + 2 * m, out_h + 2 * m, resample, preview)
             if placed is None:
@@ -265,7 +311,17 @@ def render(layers, region, out_w, out_h, fill=(0, 0, 0, 0), resample=LANCZOS,
             px, py = px - m, py - m
             alpha = Image.new("L", (piece.width + 2 * m, piece.height + 2 * m), 0)
             alpha.paste(piece.getchannel("A"), (m, m))
-            _composite_at(out, _make_glow(alpha, layer, f, preview), px - m, py - m)
+            shape, outline = alpha, None
+            if layer.outline_on and layer.outline_width > 0:
+                outline = _grow(alpha, layer.outline_width * f)
+                if layer.outline_softness > 0:
+                    outline = _blur(outline, layer.outline_softness * f / 2.0, preview)
+                shape = ImageChops.lighter(alpha, outline)
+            if layer.glow_on:
+                _composite_at(out, _make_glow(shape, layer, f, preview), px - m, py - m)
+            if outline is not None:
+                _composite_at(out, _solid(outline, layer.outline_rgb,
+                                          layer.outline_opacity * layer.opacity), px - m, py - m)
         else:
             placed = _place(layer, region, out_w, out_h, resample, preview)
             if placed is None:
@@ -302,7 +358,7 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("SC Seamless Banner Tool")
-        root.geometry("1280x720")
+        root.geometry("1500x760")
         root.minsize(900, 520)
 
         self.background = None
@@ -331,9 +387,17 @@ class App:
         # Logo effects.
         self.fx_style = tk.StringVar(value="Normal")
         self.fx_opacity = tk.DoubleVar(value=100.0)
-        self.fx_glow = tk.StringVar(value="Off")
+        self.fx_glow_on = tk.BooleanVar(value=False)
+        self.fx_glow_color = tk.StringVar(value="Auto")
         self.fx_glow_size = tk.DoubleVar(value=100.0)
         self.fx_glow_strength = tk.DoubleVar(value=100.0)
+        self.fx_glow_drop = tk.DoubleVar(value=100.0)
+        self.fx_outline_on = tk.BooleanVar(value=False)
+        self.fx_outline_color = tk.StringVar(value="Auto")
+        self.fx_outline_width = tk.DoubleVar(value=6.0)
+        self.fx_outline_softness = tk.DoubleVar(value=0.0)
+        self.fx_outline_opacity = tk.DoubleVar(value=100.0)
+        self.custom_colors = {"glow": (255, 85, 0), "outline": (255, 85, 0)}
 
         self._build_ui()
         self._update_controls()
@@ -404,33 +468,7 @@ class App:
         ttk.Combobox(opts, textvariable=self.avatar_px, values=(400, 1000, 2000),
                      width=6, state="readonly").pack(side=tk.LEFT)
 
-        fx = ttk.Frame(self.root, padding=(8, 0, 8, 6))
-        fx.pack(side=tk.TOP, fill=tk.X)
-        ttk.Label(fx, text="Logo effects —").pack(side=tk.LEFT)
-        self.fx_widgets = []
-
-        def add(widget, **pack):
-            widget.pack(side=tk.LEFT, **pack)
-            self.fx_widgets.append(widget)
-
-        ttk.Label(fx, text="Style:").pack(side=tk.LEFT, padx=(8, 2))
-        add(ttk.Combobox(fx, textvariable=self.fx_style, width=22, state="readonly",
-                         values=("Normal", "Invert what's behind")))
-        ttk.Label(fx, text="Opacity").pack(side=tk.LEFT, padx=(12, 2))
-        add(ttk.Scale(fx, from_=0, to=100, variable=self.fx_opacity, length=90,
-                      command=lambda _v: self._on_fx(fast=True)))
-        ttk.Label(fx, text="Glow:").pack(side=tk.LEFT, padx=(12, 2))
-        add(ttk.Combobox(fx, textvariable=self.fx_glow, width=16, state="readonly",
-                         values=("Off", "Auto (most visible)", "Black", "White")))
-        ttk.Label(fx, text="Size").pack(side=tk.LEFT, padx=(12, 2))
-        add(ttk.Scale(fx, from_=10, to=400, variable=self.fx_glow_size, length=90,
-                      command=lambda _v: self._on_fx(fast=True)))
-        ttk.Label(fx, text="Strength").pack(side=tk.LEFT, padx=(12, 2))
-        add(ttk.Scale(fx, from_=0, to=200, variable=self.fx_glow_strength, length=90,
-                      command=lambda _v: self._on_fx(fast=True)))
-        for w in self.fx_widgets:
-            if isinstance(w, ttk.Combobox):
-                w.bind("<<ComboboxSelected>>", lambda e: self._on_fx())
+        self._build_effects_panel()
 
         self.canvas = tk.Canvas(self.root, background="#1e1e22", highlightthickness=0,
                                 cursor="fleur")
@@ -457,6 +495,108 @@ class App:
         self.root.bind("<Tab>", self._toggle_layer)
         self.root.bind("<Control-s>", lambda e: self.export())
         self.root.bind("<Control-o>", lambda e: self.pick_background())
+
+    def _build_effects_panel(self):
+        panel = ttk.Frame(self.root, padding=(6, 0, 8, 6))
+        panel.pack(side=tk.RIGHT, fill=tk.Y)
+        self.fx_widgets = []
+        self.swatches = {}
+
+        def slider(parent, text, var, lo, hi, unit=""):
+            row = ttk.Frame(parent)
+            row.pack(fill=tk.X, pady=1)
+            ttk.Label(row, text=text, width=9).pack(side=tk.LEFT)
+            value = ttk.Label(row, width=6, anchor="e")
+            value.pack(side=tk.RIGHT)
+
+            def show(*_):
+                value.config(text=f"{var.get():.0f}{unit}")
+
+            scale = ttk.Scale(row, from_=lo, to=hi, variable=var, length=130,
+                              command=lambda _v: self._on_fx(fast=True))
+            scale.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            var.trace_add("write", show)
+            show()
+            self.fx_widgets.append(scale)
+
+        def color_row(parent, key, var):
+            row = ttk.Frame(parent)
+            row.pack(fill=tk.X, pady=(2, 3))
+            ttk.Label(row, text="Colour", width=9).pack(side=tk.LEFT)
+            combo = ttk.Combobox(row, textvariable=var, width=9, state="readonly",
+                                 values=("Auto", "Black", "White", "Custom"))
+            combo.pack(side=tk.LEFT)
+            combo.bind("<<ComboboxSelected>>", lambda e: self._on_fx())
+            self.fx_widgets.append(combo)
+            swatch = tk.Label(row, width=3, relief="solid", borderwidth=1, cursor="hand2",
+                              background="#000000")
+            swatch.pack(side=tk.LEFT, padx=6, ipady=1)
+            swatch.bind("<Button-1>", lambda e: self._pick_color(key, var))
+            self.swatches[key] = swatch
+            ttk.Button(row, text="Pick…", width=5,
+                       command=lambda: self._pick_color(key, var)).pack(side=tk.LEFT)
+
+        def check(parent, text, var):
+            cb = ttk.Checkbutton(parent, text=text, variable=var, command=self._on_fx)
+            cb.pack(anchor="w", pady=(0, 2))
+            self.fx_widgets.append(cb)
+
+        box = ttk.LabelFrame(panel, text=" Logo ", padding=6)
+        box.pack(fill=tk.X, pady=(0, 6))
+        row = ttk.Frame(box)
+        row.pack(fill=tk.X, pady=(0, 2))
+        ttk.Label(row, text="Style", width=9).pack(side=tk.LEFT)
+        combo = ttk.Combobox(row, textvariable=self.fx_style, width=20, state="readonly",
+                             values=("Normal", "Invert what's behind"))
+        combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        combo.bind("<<ComboboxSelected>>", lambda e: self._on_fx())
+        self.fx_widgets.append(combo)
+        slider(box, "Opacity", self.fx_opacity, 0, 100, "%")
+
+        box = ttk.LabelFrame(panel, text=" Outline ", padding=6)
+        box.pack(fill=tk.X, pady=(0, 6))
+        check(box, "Outline", self.fx_outline_on)
+        color_row(box, "outline", self.fx_outline_color)
+        slider(box, "Thickness", self.fx_outline_width, 1, 60, " px")
+        slider(box, "Softness", self.fx_outline_softness, 0, 40, " px")
+        slider(box, "Opacity", self.fx_outline_opacity, 0, 100, "%")
+
+        box = ttk.LabelFrame(panel, text=" Glow ", padding=6)
+        box.pack(fill=tk.X, pady=(0, 6))
+        check(box, "Glow", self.fx_glow_on)
+        color_row(box, "glow", self.fx_glow_color)
+        slider(box, "Size", self.fx_glow_size, 10, 400, "%")
+        slider(box, "Strength", self.fx_glow_strength, 0, 200, "%")
+        slider(box, "Drop", self.fx_glow_drop, 0, 400, "%")
+
+        reset = ttk.Button(panel, text="Reset effects", command=self._reset_fx)
+        reset.pack(fill=tk.X)
+        self.fx_widgets.append(reset)
+        ttk.Label(panel, wraplength=250, foreground="#555555", justify="left",
+                  text="Thickness and sizes are in banner pixels. Auto colours pick "
+                       "black or white, whichever stands out against the logo.").pack(
+            fill=tk.X, pady=(8, 0))
+
+    def _pick_color(self, key, var):
+        if not self.logo:
+            return
+        start = "#%02x%02x%02x" % self.custom_colors[key]
+        rgb, _hex = colorchooser.askcolor(color=start, title=f"{key.title()} colour",
+                                          parent=self.root)
+        if rgb:
+            self.custom_colors[key] = tuple(int(round(v)) for v in rgb)
+            var.set("Custom")
+            self._on_fx()
+
+    def _reset_fx(self):
+        for var, value in ((self.fx_style, "Normal"), (self.fx_opacity, 100.0),
+                           (self.fx_glow_on, False), (self.fx_glow_color, "Auto"),
+                           (self.fx_glow_size, 100.0), (self.fx_glow_strength, 100.0),
+                           (self.fx_glow_drop, 100.0), (self.fx_outline_on, False),
+                           (self.fx_outline_color, "Auto"), (self.fx_outline_width, 6.0),
+                           (self.fx_outline_softness, 0.0), (self.fx_outline_opacity, 100.0)):
+            var.set(value)
+        self._on_fx()
 
     def _update_controls(self):
         if self.background is None:
@@ -574,10 +714,18 @@ class App:
             return
         logo.blend = "invert" if self.fx_style.get().startswith("Invert") else "normal"
         logo.opacity = self.fx_opacity.get() / 100.0
-        logo.glow = {"Off": "off", "Black": "black", "White": "white"}.get(
-            self.fx_glow.get(), "auto")
+        logo.glow_on = self.fx_glow_on.get()
+        logo.glow_mode = self.fx_glow_color.get().lower()
+        logo.glow_custom = self.custom_colors["glow"]
         logo.glow_size = max(0.1, self.fx_glow_size.get() / 100.0)
         logo.glow_strength = self.fx_glow_strength.get() / 100.0
+        logo.glow_drop = self.fx_glow_drop.get() / 100.0
+        logo.outline_on = self.fx_outline_on.get()
+        logo.outline_mode = self.fx_outline_color.get().lower()
+        logo.outline_custom = self.custom_colors["outline"]
+        logo.outline_width = self.fx_outline_width.get()
+        logo.outline_softness = self.fx_outline_softness.get()
+        logo.outline_opacity = self.fx_outline_opacity.get() / 100.0
 
     def _on_fx(self, fast=False):
         self._apply_fx()
@@ -586,23 +734,32 @@ class App:
             self._schedule_sharp()
         self.request_redraw()
 
-    def _resolve_glow(self):
-        """Pick the glow colour. Auto uses black behind a light logo and white
-        behind a dark one, so the logo stands out from its glow. It is worked
+    def _resolve_colors(self):
+        """Work out the glow and outline colours. Auto uses black around a light
+        logo and white around a dark one, so the logo stands out. It is worked
         out once for the whole image, so the banner and avatar always match."""
         logo = self.logo
         if not logo:
             return
-        if logo.glow == "black":
-            logo.glow_rgb = (0, 0, 0)
-        elif logo.glow == "white":
-            logo.glow_rgb = (255, 255, 255)
-        elif logo.glow == "auto":
-            if logo.blend == "invert" and self.background:
-                visible = 255 - self._luminance_behind(logo)
+        auto = None
+        for key in ("glow", "outline"):
+            mode = getattr(logo, key + "_mode")
+            if mode == "black":
+                rgb = (0, 0, 0)
+            elif mode == "white":
+                rgb = (255, 255, 255)
+            elif mode == "custom":
+                rgb = getattr(logo, key + "_custom")
             else:
-                visible = logo.mean_luminance()
-            logo.glow_rgb = (0, 0, 0) if visible >= 128 else (255, 255, 255)
+                if auto is None:
+                    if logo.blend == "invert" and self.background:
+                        visible = 255 - self._luminance_behind(logo)
+                    else:
+                        visible = logo.mean_luminance()
+                    auto = (0, 0, 0) if visible >= 128 else (255, 255, 255)
+                rgb = auto
+            setattr(logo, key + "_rgb", rgb)
+            self.swatches[key].config(background="#%02x%02x%02x" % rgb)
 
     def _luminance_behind(self, logo):
         """Average brightness of the background under the logo's shape."""
@@ -744,7 +901,7 @@ class App:
 
     def _redraw(self):
         self._redraw_job = None
-        self._resolve_glow()
+        self._resolve_colors()
         c = self.canvas
         cw, ch = self._layout()
 
@@ -959,15 +1116,15 @@ class App:
 
         self.root.config(cursor="watch")
         self.root.update_idletasks()
-        self._resolve_glow()
+        self._resolve_colors()
         try:
             banner = render(self._banner_layers(), (0, 0, BANNER_W, BANNER_H),
                             BANNER_W, BANNER_H, fill=(0, 0, 0, 255))
             size = int(self.avatar_px.get())
             layers = [self.background] + ([self.logo] if self.logo else [])
             avatar = render(layers, self._avatar_box(0.0), size, size, fill=(0, 0, 0, 255))
-            banner.convert("RGB").save(banner_path, optimize=True)
-            avatar.convert("RGB").save(avatar_path, optimize=True)
+            banner.convert("RGB").save(banner_path)
+            avatar.convert("RGB").save(avatar_path)
         except Exception as exc:
             messagebox.showerror("Export failed", str(exc))
             return
