@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""SoundCloud Image Helper.
+"""SC Seamless Banner Tool.
 
-A small GUI for making a SoundCloud header (banner) and profile picture that
+A small GUI for making a SoundCloud banner and profile picture that
 line up seamlessly.
 
 Workflow
   1. Pick a background image. It is shown inside the 2480 x 520 SoundCloud
-     header crop; drag it to move it, and use the mouse wheel, the corner
+     banner crop; drag it to move it, and use the mouse wheel, the corner
      handles or the size slider to resize it.
   2. Pick a logo (a PNG with a transparent background). It is placed over the
      profile-picture spot, which is the 400 x 400 square 60 px from the top
-     and 60 px from the left of the header. Move and resize it as you like.
-  3. Export. Two PNGs are written: the header (2480 x 520) and the profile
-     picture, which is exactly the part of the header under the avatar, so
+     and 60 px from the left of the banner. Move and resize it as you like.
+  3. Export. Two PNGs are written: the banner (2480 x 520) and the profile
+     picture, which is exactly the part of the banner under the avatar, so
      the two images meet without a seam on your SoundCloud page.
 
 Requires Python 3 with Tkinter and Pillow (pip install pillow).
@@ -29,7 +29,7 @@ except ImportError:  # pragma: no cover - shown to the user at start-up
     sys.stderr.write("This program needs Pillow: pip install pillow\n")
     raise
 
-# --- SoundCloud geometry (in header pixels) ---------------------------------
+# --- SoundCloud geometry (in banner pixels) ---------------------------------
 BANNER_W, BANNER_H = 2480, 520
 AVATAR_X, AVATAR_Y, AVATAR_SIZE = 60, 60, 400
 
@@ -46,7 +46,7 @@ IMAGE_TYPES = [
     ("All files", "*.*"),
 ]
 
-VIEW_MARGIN = 0.12      # workspace shown around the header, as a fraction of its width
+VIEW_MARGIN = 0.12      # workspace shown around the banner, as a fraction of its width
 HANDLE = 7              # half size of resize handles, in screen pixels
 MIN_SCALE, MAX_SCALE = 0.01, 40.0
 
@@ -65,8 +65,8 @@ def load_image(path):
 
 
 class Layer:
-    """An image placed on the header. x, y: top-left corner in header pixels;
-    scale: header pixels per source pixel."""
+    """An image placed on the banner. x, y: top-left corner in banner pixels;
+    scale: banner pixels per source pixel."""
 
     def __init__(self, name, image, path):
         self.name = name
@@ -88,7 +88,7 @@ class Layer:
         return self.x <= bx <= self.x + self.w and self.y <= by <= self.y + self.h
 
     def set_scale(self, scale, ax=None, ay=None):
-        """Change scale keeping the header point (ax, ay) fixed (default: centre)."""
+        """Change scale keeping the banner point (ax, ay) fixed (default: centre)."""
         scale = max(MIN_SCALE, min(MAX_SCALE, scale))
         if ax is None:
             ax, ay = self.x + self.w / 2, self.y + self.h / 2
@@ -113,7 +113,7 @@ class Layer:
 
 
 def render(layers, region, out_w, out_h, fill=(0, 0, 0, 0), resample=LANCZOS):
-    """Render the part `region` = (x, y, w, h) of the header, in header pixels,
+    """Render the part `region` = (x, y, w, h) of the banner, in banner pixels,
     to an RGBA image of out_w x out_h, resampling each layer from its source
     image so nothing is resized twice."""
     rx, ry, rw, rh = region
@@ -122,7 +122,7 @@ def render(layers, region, out_w, out_h, fill=(0, 0, 0, 0), resample=LANCZOS):
     for layer in layers:
         if layer is None:
             continue
-        # Visible part of the layer, in header pixels.
+        # Visible part of the layer, in banner pixels.
         x0 = max(layer.x, rx)
         y0 = max(layer.y, ry)
         x1 = min(layer.x + layer.w, rx + rw)
@@ -164,7 +164,7 @@ def checkerboard(w, h, size=12):
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("SoundCloud Image Helper")
+        root.title("SC Seamless Banner Tool")
         root.geometry("1280x720")
         root.minsize(900, 520)
 
@@ -172,8 +172,8 @@ class App:
         self.logo = None
         self.active = None          # the layer being edited
         self.drag = None            # current mouse drag state
-        self.view_scale = 1.0       # screen pixels per header pixel
-        self.view_ox = 0.0          # screen position of header (0, 0)
+        self.view_scale = 1.0       # screen pixels per banner pixel
+        self.view_ox = 0.0          # screen position of banner (0, 0)
         self.view_oy = 0.0
         self._checker = None
         self._photo = None
@@ -231,7 +231,7 @@ class App:
         self.fit_frame.pack(side=tk.LEFT, padx=12)
         self.fit_buttons = {
             "background": [
-                ("Fill header", lambda: self._fit(self.background, (0, 0, BANNER_W, BANNER_H), True)),
+                ("Fill banner", lambda: self._fit(self.background, (0, 0, BANNER_W, BANNER_H), True)),
                 ("Fit width", self._fit_bg_width),
                 ("Centre", lambda: self._center(self.background, (0, 0, BANNER_W, BANNER_H))),
                 ("Actual size", self._actual_size),
@@ -252,7 +252,7 @@ class App:
                         command=self.request_redraw).pack(side=tk.LEFT, padx=8)
         ttk.Checkbutton(opts, text="Preview (hide outside the crop)", variable=self.preview_mode,
                         command=self.request_redraw).pack(side=tk.LEFT, padx=8)
-        ttk.Checkbutton(opts, text="Include logo in header", variable=self.logo_in_banner,
+        ttk.Checkbutton(opts, text="Include logo in banner", variable=self.logo_in_banner,
                         command=self.request_redraw).pack(side=tk.LEFT, padx=8)
         ttk.Label(opts, text="Profile picture size:").pack(side=tk.LEFT, padx=(12, 2))
         ttk.Combobox(opts, textvariable=self.avatar_px, values=(400, 1000, 2000),
@@ -266,7 +266,7 @@ class App:
         self.status.pack(side=tk.BOTTOM, fill=tk.X)
         ttk.Label(self.root, padding=(8, 3, 8, 0), anchor="w", foreground="#555555",
                   text="Drag to move · mouse wheel or corner handles to resize (Shift = finer) · "
-                       "Ctrl+drag snaps to the header and avatar · arrow keys nudge (Shift ×10) · "
+                       "Ctrl+drag snaps to the banner and avatar · arrow keys nudge (Shift ×10) · "
                        "Tab switches layer · Ctrl+S exports").pack(side=tk.BOTTOM, fill=tk.X)
 
         c = self.canvas
@@ -288,7 +288,7 @@ class App:
         if self.background is None:
             step = "Step 1 — choose a background image"
         elif self.logo is None:
-            step = ("Step 1 — position the background inside the 2480×520 header, "
+            step = ("Step 1 — position the background inside the 2480×520 banner, "
                     "then choose your logo")
         else:
             step = "Step 2 — position your logo, then export"
@@ -540,14 +540,14 @@ class App:
         if any(layers):
             img.alpha_composite(render(layers, region, cw, ch, resample=resample))
 
-        # Dim (or hide) what falls outside the header crop.
+        # Dim (or hide) what falls outside the banner crop.
         shade = Image.new("RGBA", (cw, ch), (16, 16, 20, 255 if preview else 170))
         ImageDraw.Draw(shade).rectangle([frame_box[0], frame_box[1],
                                          frame_box[2] - 1, frame_box[3] - 1], fill=(0, 0, 0, 0))
         img.alpha_composite(shade)
 
         if preview and self.logo:
-            # Show the profile picture as SoundCloud does: a circle over the header.
+            # Show the profile picture as SoundCloud does: a circle over the banner.
             size = max(1, int(round(AVATAR_SIZE * self.view_scale)))
             av = render([self.background, self.logo], self._avatar_box(0.0), size, size,
                         resample=resample)
@@ -559,10 +559,10 @@ class App:
         self._photo = ImageTk.PhotoImage(img)
         c.create_image(0, 0, image=self._photo, anchor="nw")
 
-        # Header frame.
+        # Banner frame.
         c.create_rectangle(*frame_box, outline="#ff5500", width=2)
         c.create_text(frame_box[0], frame_box[1] - 6, anchor="sw", fill="#ff9a5c",
-                      text=f"SoundCloud header crop  {BANNER_W} × {BANNER_H}")
+                      text=f"SoundCloud banner crop  {BANNER_W} × {BANNER_H}")
 
         if self.show_guides.get():
             ax0, ay0 = self.to_screen(AVATAR_X, AVATAR_Y)
@@ -640,7 +640,7 @@ class App:
         if self.drag[0] == "move":
             _, ox, oy = self.drag
             nx, ny = bx - ox, by - oy
-            if event.state & 0x0004:  # Ctrl: snap edges to the header and avatar
+            if event.state & 0x0004:  # Ctrl: snap edges to the banner and avatar
                 nx, ny = self._snap(a, nx, ny)
             a.x, a.y = nx, ny
             self._changed(sync=False)
@@ -699,8 +699,8 @@ class App:
             messagebox.showinfo("Nothing to export", "Choose a background image first.")
             return
         path = filedialog.asksaveasfilename(
-            title="Save header as…", defaultextension=".png",
-            initialfile="soundcloud_header.png", filetypes=[("PNG image", "*.png")])
+            title="Save banner as…", defaultextension=".png",
+            initialfile="soundcloud_banner.png", filetypes=[("PNG image", "*.png")])
         if not path:
             return
         root_, _ext = os.path.splitext(path)
@@ -729,16 +729,16 @@ class App:
         uncovered = self._uncovered_note()
         messagebox.showinfo(
             "Exported",
-            f"Header ({BANNER_W}×{BANNER_H}):\n{banner_path}\n\n"
+            f"Banner ({BANNER_W}×{BANNER_H}):\n{banner_path}\n\n"
             f"Profile picture ({size}×{size}):\n{avatar_path}\n\n"
-            "Upload the header as your SoundCloud header image and the profile "
+            "Upload the banner as your SoundCloud banner image and the profile "
             "picture as your profile image. Don't zoom or move the profile picture "
             "in SoundCloud's crop dialog, or the two won't line up." + uncovered)
 
     def _uncovered_note(self):
         bg = self.background
         if bg.x > 0.5 or bg.y > 0.5 or bg.x + bg.w < BANNER_W - 0.5 or bg.y + bg.h < BANNER_H - 0.5:
-            return "\n\nNote: the background doesn't cover the whole header; the gaps were filled with black."
+            return "\n\nNote: the background doesn't cover the whole banner; the gaps were filled with black."
         return ""
 
 
