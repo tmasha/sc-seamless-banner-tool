@@ -19,12 +19,13 @@ Requires Python 3 with Tkinter and Pillow (pip install pillow).
 """
 
 import os
+from math import ceil, floor
 import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 try:
-    from PIL import Image, ImageDraw, ImageOps, ImageTk
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageTk
 except ImportError:  # pragma: no cover - shown to the user at start-up
     sys.stderr.write("This program needs Pillow: pip install pillow\n")
     raise
@@ -32,6 +33,17 @@ except ImportError:  # pragma: no cover - shown to the user at start-up
 # --- SoundCloud geometry (in banner pixels) ---------------------------------
 BANNER_W, BANNER_H = 2480, 520
 AVATAR_X, AVATAR_Y, AVATAR_SIZE = 60, 60, 400
+
+# Logo glow: the same four stacked shadows as the hero text on tmasha.github.io
+# (CSS text-shadow: 0 0 2px .9, 0 1px 4px .9, 0 0 14px .75, 0 2px 28px .85),
+# doubled because SoundCloud shows the banner at half size on desktop.
+# Each entry: (y offset, blur radius, opacity), in banner pixels.
+GLOW_STACK = [
+    (0, 4, 0.90),
+    (2, 8, 0.90),
+    (0, 28, 0.75),
+    (4, 56, 0.85),
+]
 
 # Approximate area SoundCloud covers with the name / location labels on
 # desktop, shown only as an optional guide.
@@ -75,6 +87,44 @@ class Layer:
         self.x = 0.0
         self.y = 0.0
         self.scale = 1.0
+        # Effects (used for the logo).
+        self.blend = "normal"        # "normal" or "invert" (inverts what's behind)
+        self.opacity = 1.0
+        self.glow = "off"            # "off", "auto", "black" or "white"
+        self.glow_size = 1.0
+        self.glow_strength = 1.0
+        self.glow_rgb = (0, 0, 0)    # resolved colour, set by the app before rendering
+
+    def source_for(self, out_per_src):
+        """A copy of the image shrunk by a power of two that still has at least
+        as many pixels as needed when drawn at out_per_src output pixels per
+        source pixel. Used for the on-screen preview."""
+        if not hasattr(self, "_mips"):
+            self._mips = [self.image]
+        level = 0
+        while out_per_src * (2 ** (level + 1)) <= 1.0:
+            if level + 1 >= len(self._mips):
+                prev = self._mips[-1]
+                if min(prev.size) < 64:
+                    break
+                self._mips.append(prev.reduce(2))
+            level += 1
+        return self._mips[level]
+
+    def glow_reach(self):
+        """How far the glow reaches past the logo, in banner pixels."""
+        return max(abs(dy) + 3 * blur / 2.0 for dy, blur, _ in GLOW_STACK) * self.glow_size
+
+    def mean_luminance(self):
+        """Average brightness (0-255) of the visible pixels of the image."""
+        if not hasattr(self, "_mean_lum"):
+            small = self.image.copy()
+            small.thumbnail((128, 128))
+            lum = small.convert("L").tobytes()
+            alpha = small.getchannel("A").tobytes()
+            total = sum(alpha)
+            self._mean_lum = (sum(l * a for l, a in zip(lum, alpha)) / total) if total else 255
+        return self._mean_lum
 
     @property
     def w(self):
@@ -112,43 +162,130 @@ class Layer:
         self.y = by + (bh - self.h) / 2
 
 
-def render(layers, region, out_w, out_h, fill=(0, 0, 0, 0), resample=LANCZOS):
-    """Render the part `region` = (x, y, w, h) of the banner, in banner pixels,
-    to an RGBA image of out_w x out_h, resampling each layer from its source
-    image so nothing is resized twice."""
+def _place(layer, region, out_w, out_h, resample, preview=False):
+    """Resample the part of `layer` that falls in `region` = (x, y, w, h), in
+    banner pixels, drawn at out_w x out_h. Returns (image, x, y): the piece and
+    where it goes in the output, or None if the layer is not in the region.
+
+    Every output pixel maps to the same source position whatever the region,
+    so the banner and the profile picture are sampled identically. With
+    preview=True a pre-shrunk copy of the source is used, which is much faster."""
     rx, ry, rw, rh = region
     fx, fy = out_w / rw, out_h / rh
-    out = Image.new("RGBA", (out_w, out_h), fill)
+    # The layer's exact edges in output pixels.
+    lx0, ly0 = (layer.x - rx) * fx, (layer.y - ry) * fy
+    lx1, ly1 = lx0 + layer.w * fx, ly0 + layer.h * fy
+    # Whole output pixels covered by it.
+    dx0, dy0 = max(0, ceil(lx0 - 1e-6)), max(0, ceil(ly0 - 1e-6))
+    dx1, dy1 = min(out_w, floor(lx1 + 1e-6)), min(out_h, floor(ly1 + 1e-6))
+    if dx1 <= dx0 or dy1 <= dy0:
+        return None
+    src = layer.source_for(layer.scale * fx) if preview else layer.image
+    kx = layer.image.width / src.width    # full-size pixels per pixel of `src`
+    ky = layer.image.height / src.height
+    sx, sy = fx * layer.scale * kx, fy * layer.scale * ky  # output px per src px
+    box = (max(0.0, (dx0 - lx0) / sx), max(0.0, (dy0 - ly0) / sy),
+           min(float(src.width), (dx1 - lx0) / sx), min(float(src.height), (dy1 - ly0) / sy))
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return None
+    return src.resize((dx1 - dx0, dy1 - dy0), resample, box=box), dx0, dy0
+
+
+def _scale_alpha(mask, factor):
+    """Multiply an L image by factor (0..1+), clamped to 255."""
+    if 0.999 <= factor <= 1.001:
+        return mask
+    lut = [min(255, int(v * factor + 0.5)) for v in range(256)]
+    return mask.point(lut)
+
+
+def _blur(mask, sigma, quick):
+    """Gaussian blur; when quick, large blurs run on a shrunk copy (a soft glow
+    looks the same, and it is many times faster)."""
+    if sigma <= 0.3:
+        return mask
+    step = int(sigma / 2.5) if quick else 1
+    if step < 2:
+        return mask.filter(ImageFilter.GaussianBlur(sigma))
+    w, h = mask.size
+    small = mask.resize((max(1, w // step), max(1, h // step)), BILINEAR)
+    small = small.filter(ImageFilter.GaussianBlur(sigma / step))
+    return small.resize((w, h), BILINEAR)
+
+
+def _make_glow(alpha, layer, f, quick):
+    """Build the glow for a layer from its alpha mask (an L image in output
+    pixels; f = output pixels per banner pixel)."""
+    k = layer.glow_size * f
+    total = None
+    for dy, blur, strength in GLOW_STACK:
+        m = alpha
+        shift = int(round(dy * k))
+        if shift:
+            m = Image.new("L", alpha.size, 0)
+            m.paste(alpha, (0, shift))
+        m = _scale_alpha(_blur(m, blur * k / 2.0, quick),  # CSS blur radius = 2 sigma
+                         strength * layer.glow_strength * layer.opacity)
+        # Stack the shadows: a over b = a + b * (1 - a).
+        total = m if total is None else ImageChops.add(
+            m, ImageChops.multiply(total, ImageChops.invert(m)))
+    glow = Image.new("RGBA", alpha.size, layer.glow_rgb + (0,))
+    glow.putalpha(total)
+    return glow
+
+
+def _composite_at(out, im, x, y):
+    """alpha_composite `im` onto `out` with its top-left at (x, y), clipped."""
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(out.width, x + im.width), min(out.height, y + im.height)
+    if x1 > x0 and y1 > y0:
+        out.alpha_composite(im, (x0, y0), (x0 - x, y0 - y, x1 - x, y1 - y))
+
+
+def render(layers, region, out_w, out_h, fill=(0, 0, 0, 0), resample=LANCZOS,
+           preview=False, base=None):
+    """Render the part `region` = (x, y, w, h) of the banner, in banner pixels,
+    to an RGBA image of out_w x out_h (drawn over `base` if given), with each
+    layer's glow, opacity and blend style applied."""
+    rx, ry, rw, rh = region
+    f = out_w / rw
+    out = base if base is not None else Image.new("RGBA", (out_w, out_h), fill)
     for layer in layers:
         if layer is None:
             continue
-        # Visible part of the layer, in banner pixels.
-        x0 = max(layer.x, rx)
-        y0 = max(layer.y, ry)
-        x1 = min(layer.x + layer.w, rx + rw)
-        y1 = min(layer.y + layer.h, ry + rh)
-        if x1 <= x0 or y1 <= y0:
-            continue
-        # Destination rectangle in output pixels.
-        dx0 = int(round((x0 - rx) * fx))
-        dy0 = int(round((y0 - ry) * fy))
-        dx1 = int(round((x1 - rx) * fx))
-        dy1 = int(round((y1 - ry) * fy))
-        if dx1 <= dx0 or dy1 <= dy0:
-            continue
-        # Map the destination rectangle back to source pixels (exactly, so the
-        # rounding above does not shift the image).
-        s = layer.scale
-        sx0 = ((rx + dx0 / fx) - layer.x) / s
-        sy0 = ((ry + dy0 / fy) - layer.y) / s
-        sx1 = ((rx + dx1 / fx) - layer.x) / s
-        sy1 = ((ry + dy1 / fy) - layer.y) / s
-        iw, ih = layer.image.size
-        box = (max(0.0, sx0), max(0.0, sy0), min(float(iw), sx1), min(float(ih), sy1))
-        if box[2] <= box[0] or box[3] <= box[1]:
-            continue
-        piece = layer.image.resize((dx1 - dx0, dy1 - dy0), resample, box=box)
-        out.alpha_composite(piece, (dx0, dy0))
+        if layer.glow != "off":
+            # Include the parts of the logo just outside the region, so their
+            # glow still reaches into it (keeps the avatar seamless).
+            m = int(ceil(layer.glow_reach() * f)) + 2
+            padded = (rx - m / f, ry - m / f, rw + 2 * m / f, rh + 2 * m / f)
+            placed = _place(layer, padded, out_w + 2 * m, out_h + 2 * m, resample, preview)
+            if placed is None:
+                continue
+            piece, px, py = placed
+            px, py = px - m, py - m
+            alpha = Image.new("L", (piece.width + 2 * m, piece.height + 2 * m), 0)
+            alpha.paste(piece.getchannel("A"), (m, m))
+            _composite_at(out, _make_glow(alpha, layer, f, preview), px - m, py - m)
+        else:
+            placed = _place(layer, region, out_w, out_h, resample, preview)
+            if placed is None:
+                continue
+            piece, px, py = placed
+        alpha = _scale_alpha(piece.getchannel("A"), layer.opacity)
+        if layer.blend == "invert":
+            # Show the inverse of whatever is behind, in the logo's shape.
+            x0, y0 = max(0, px), max(0, py)
+            x1, y1 = min(out_w, px + piece.width), min(out_h, py + piece.height)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            behind = out.crop((x0, y0, x1, y1))
+            inverted = ImageOps.invert(behind.convert("RGB")).convert("RGBA")
+            inverted.putalpha(behind.getchannel("A"))
+            mask = alpha.crop((x0 - px, y0 - py, x1 - px, y1 - py))
+            out.paste(Image.composite(inverted, behind, mask), (x0, y0))
+        else:
+            piece.putalpha(alpha)
+            _composite_at(out, piece, px, py)
     return out
 
 
@@ -177,6 +314,9 @@ class App:
         self.view_oy = 0.0
         self._checker = None
         self._photo = None
+        self._bg_cache = None       # (key, rendered checkerboard + background)
+        self._shade = None          # (key, overlay that dims outside the crop)
+        self._circle = None         # avatar-shaped mask for the preview
         self._redraw_job = None
         self._fast = False          # cheaper resampling while dragging
         self._updating_ui = False
@@ -188,6 +328,12 @@ class App:
         self.avatar_px = tk.IntVar(value=1000)
         self.size_var = tk.DoubleVar(value=100.0)
         self.layer_choice = tk.StringVar(value="background")
+        # Logo effects.
+        self.fx_style = tk.StringVar(value="Normal")
+        self.fx_opacity = tk.DoubleVar(value=100.0)
+        self.fx_glow = tk.StringVar(value="Off")
+        self.fx_glow_size = tk.DoubleVar(value=100.0)
+        self.fx_glow_strength = tk.DoubleVar(value=100.0)
 
         self._build_ui()
         self._update_controls()
@@ -258,6 +404,34 @@ class App:
         ttk.Combobox(opts, textvariable=self.avatar_px, values=(400, 1000, 2000),
                      width=6, state="readonly").pack(side=tk.LEFT)
 
+        fx = ttk.Frame(self.root, padding=(8, 0, 8, 6))
+        fx.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(fx, text="Logo effects —").pack(side=tk.LEFT)
+        self.fx_widgets = []
+
+        def add(widget, **pack):
+            widget.pack(side=tk.LEFT, **pack)
+            self.fx_widgets.append(widget)
+
+        ttk.Label(fx, text="Style:").pack(side=tk.LEFT, padx=(8, 2))
+        add(ttk.Combobox(fx, textvariable=self.fx_style, width=22, state="readonly",
+                         values=("Normal", "Invert what's behind")))
+        ttk.Label(fx, text="Opacity").pack(side=tk.LEFT, padx=(12, 2))
+        add(ttk.Scale(fx, from_=0, to=100, variable=self.fx_opacity, length=90,
+                      command=lambda _v: self._on_fx(fast=True)))
+        ttk.Label(fx, text="Glow:").pack(side=tk.LEFT, padx=(12, 2))
+        add(ttk.Combobox(fx, textvariable=self.fx_glow, width=16, state="readonly",
+                         values=("Off", "Auto (most visible)", "Black", "White")))
+        ttk.Label(fx, text="Size").pack(side=tk.LEFT, padx=(12, 2))
+        add(ttk.Scale(fx, from_=10, to=400, variable=self.fx_glow_size, length=90,
+                      command=lambda _v: self._on_fx(fast=True)))
+        ttk.Label(fx, text="Strength").pack(side=tk.LEFT, padx=(12, 2))
+        add(ttk.Scale(fx, from_=0, to=200, variable=self.fx_glow_strength, length=90,
+                      command=lambda _v: self._on_fx(fast=True)))
+        for w in self.fx_widgets:
+            if isinstance(w, ttk.Combobox):
+                w.bind("<<ComboboxSelected>>", lambda e: self._on_fx())
+
         self.canvas = tk.Canvas(self.root, background="#1e1e22", highlightthickness=0,
                                 cursor="fleur")
         self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -298,6 +472,11 @@ class App:
                              state=tk.NORMAL if self.background else tk.DISABLED)
         self.rb_bg.config(state=tk.NORMAL if self.background else tk.DISABLED)
         self.rb_logo.config(state=tk.NORMAL if self.logo else tk.DISABLED)
+        for w in self.fx_widgets:
+            if isinstance(w, ttk.Combobox):
+                w.config(state="readonly" if self.logo else tk.DISABLED)
+            else:
+                w.state(["!disabled"] if self.logo else ["disabled"])
 
         for w in self.fit_frame.winfo_children():
             w.destroy()
@@ -382,10 +561,59 @@ class App:
             layer.x = ax + (aw - bw * layer.scale) / 2 - bbox[0] * layer.scale
             layer.y = ay + (ah - bh * layer.scale) / 2 - bbox[1] * layer.scale
         self.logo = layer
+        self._apply_fx()
         self.active = layer
         self.layer_choice.set("logo")
         self._update_controls()
         self.request_redraw()
+
+    def _apply_fx(self):
+        """Copy the logo-effect controls onto the logo layer."""
+        logo = self.logo
+        if not logo:
+            return
+        logo.blend = "invert" if self.fx_style.get().startswith("Invert") else "normal"
+        logo.opacity = self.fx_opacity.get() / 100.0
+        logo.glow = {"Off": "off", "Black": "black", "White": "white"}.get(
+            self.fx_glow.get(), "auto")
+        logo.glow_size = max(0.1, self.fx_glow_size.get() / 100.0)
+        logo.glow_strength = self.fx_glow_strength.get() / 100.0
+
+    def _on_fx(self, fast=False):
+        self._apply_fx()
+        if fast:
+            self._fast = True
+            self._schedule_sharp()
+        self.request_redraw()
+
+    def _resolve_glow(self):
+        """Pick the glow colour. Auto uses black behind a light logo and white
+        behind a dark one, so the logo stands out from its glow. It is worked
+        out once for the whole image, so the banner and avatar always match."""
+        logo = self.logo
+        if not logo:
+            return
+        if logo.glow == "black":
+            logo.glow_rgb = (0, 0, 0)
+        elif logo.glow == "white":
+            logo.glow_rgb = (255, 255, 255)
+        elif logo.glow == "auto":
+            if logo.blend == "invert" and self.background:
+                visible = 255 - self._luminance_behind(logo)
+            else:
+                visible = logo.mean_luminance()
+            logo.glow_rgb = (0, 0, 0) if visible >= 128 else (255, 255, 255)
+
+    def _luminance_behind(self, logo):
+        """Average brightness of the background under the logo's shape."""
+        n = 48
+        box = (logo.x, logo.y, logo.w, logo.h)
+        behind = render([self.background], box, n, n, fill=(0, 0, 0, 255), resample=BILINEAR,
+                        preview=True)
+        mask = logo.image.getchannel("A").resize((n, n), BILINEAR).tobytes()
+        lum = behind.convert("L").tobytes()
+        total = sum(mask)
+        return sum(l * a for l, a in zip(lum, mask)) / total if total else 128
 
     def _remove_logo(self):
         self.logo = None
@@ -516,16 +744,13 @@ class App:
 
     def _redraw(self):
         self._redraw_job = None
+        self._resolve_glow()
         c = self.canvas
         cw, ch = self._layout()
-        c.delete("all")
 
-        # Whole visible workspace, rendered in one pass.
+        # The visible workspace, in banner pixels.
         region_x, region_y = self.to_banner(0, 0)
         region = (region_x, region_y, cw / self.view_scale, ch / self.view_scale)
-        if self._checker is None or self._checker.size != (cw, ch):
-            self._checker = checkerboard(cw, ch)
-        img = self._checker.copy()
         resample = BILINEAR if self._fast else LANCZOS
         preview = self.preview_mode.get()
 
@@ -533,30 +758,52 @@ class App:
         fx1, fy1 = self.to_screen(BANNER_W, BANNER_H)
         frame_box = (int(round(fx0)), int(round(fy0)), int(round(fx1)), int(round(fy1)))
 
-        if preview:
-            layers = self._banner_layers()
-        else:
-            layers = [self.background, self.logo]
-        if any(layers):
-            img.alpha_composite(render(layers, region, cw, ch, resample=resample))
+        # Checkerboard + background, cached: dragging the logo reuses it.
+        bg = self.background
+        bg_key = (cw, ch, region, resample, id(bg), bg and (bg.x, bg.y, bg.scale))
+        if self._bg_cache is None or self._bg_cache[0] != bg_key:
+            if self._checker is None or self._checker.size != (cw, ch):
+                self._checker = checkerboard(cw, ch)
+            base = self._checker.copy()
+            if bg:
+                render([bg], region, cw, ch, resample=resample, preview=True, base=base)
+            self._bg_cache = (bg_key, base)
+        img = self._bg_cache[1].copy()
 
-        # Dim (or hide) what falls outside the banner crop.
-        shade = Image.new("RGBA", (cw, ch), (16, 16, 20, 255 if preview else 170))
-        ImageDraw.Draw(shade).rectangle([frame_box[0], frame_box[1],
-                                         frame_box[2] - 1, frame_box[3] - 1], fill=(0, 0, 0, 0))
-        img.alpha_composite(shade)
+        show_logo = self.logo and (self.logo_in_banner.get() or not preview)
+        if show_logo:
+            render([self.logo], region, cw, ch, resample=resample, preview=True, base=img)
 
         if preview and self.logo:
             # Show the profile picture as SoundCloud does: a circle over the banner.
             size = max(1, int(round(AVATAR_SIZE * self.view_scale)))
-            av = render([self.background, self.logo], self._avatar_box(0.0), size, size,
-                        resample=resample)
-            circle = Image.new("L", (size, size), 0)
-            ImageDraw.Draw(circle).ellipse([0, 0, size - 1, size - 1], fill=255)
-            ax, ay = self.to_screen(AVATAR_X, AVATAR_Y)
-            img.paste(av, (int(round(ax)), int(round(ay))), circle)
+            ax, ay = (int(round(v)) for v in self.to_screen(AVATAR_X, AVATAR_Y))
+            if show_logo:
+                av = img.crop((ax, ay, ax + size, ay + size))
+            else:
+                av = render([bg, self.logo], self._avatar_box(0.0), size, size,
+                            resample=resample, preview=True)
+            if self._circle is None or self._circle.size != (size, size):
+                self._circle = Image.new("L", (size, size), 0)
+                ImageDraw.Draw(self._circle).ellipse([0, 0, size - 1, size - 1], fill=255)
+            img.paste(av, (ax, ay), self._circle)
 
-        self._photo = ImageTk.PhotoImage(img)
+        # Dim (or hide) what falls outside the banner crop.
+        shade_key = (cw, ch, frame_box, preview)
+        if self._shade is None or self._shade[0] != shade_key:
+            shade = Image.new("RGBA", (cw, ch), (16, 16, 20, 255 if preview else 170))
+            ImageDraw.Draw(shade).rectangle([frame_box[0], frame_box[1],
+                                             frame_box[2] - 1, frame_box[3] - 1],
+                                            fill=(0, 0, 0, 0))
+            self._shade = (shade_key, shade)
+        img.alpha_composite(self._shade[1])
+
+        # Reuse the canvas photo when the size is unchanged (much cheaper).
+        if self._photo is not None and (self._photo.width(), self._photo.height()) == (cw, ch):
+            self._photo.paste(img)
+        else:
+            self._photo = ImageTk.PhotoImage(img)
+        c.delete("all")
         c.create_image(0, 0, image=self._photo, anchor="nw")
 
         # Banner frame.
@@ -712,6 +959,7 @@ class App:
 
         self.root.config(cursor="watch")
         self.root.update_idletasks()
+        self._resolve_glow()
         try:
             banner = render(self._banner_layers(), (0, 0, BANNER_W, BANNER_H),
                             BANNER_W, BANNER_H, fill=(0, 0, 0, 255))

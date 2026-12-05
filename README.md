@@ -45,6 +45,17 @@ or it won't line up with the banner.
 - Tab: switch between background and logo
 - Ctrl+O: choose background · Ctrl+S: export
 
+### Logo effects
+
+- **Style → Invert what's behind**: the logo shows the inverse of the background behind it,
+  so it stands out on any image.
+- **Glow**: a soft shadow around the logo (the same layered glow as the name on
+  [tmasha.github.io](https://tmasha.github.io)). *Auto* picks black behind a light logo and
+  white behind a dark one; or choose black or white. *Size* and *Strength* adjust it.
+- **Opacity**: fade the logo.
+
+The glow carries across the edge of the profile picture into the banner, so it stays seamless.
+
 ### Options
 
 - **Include logo in banner**: also draws the logo into the banner image. Leave it on if your
