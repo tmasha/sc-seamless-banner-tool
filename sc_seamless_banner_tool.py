@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SoundCloud Image Helper.
+"""SC Seamless Banner Tool.
 
 A small GUI for making a SoundCloud header (banner) and profile picture that
 line up seamlessly.
@@ -164,7 +164,7 @@ def checkerboard(w, h, size=12):
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("SoundCloud Image Helper")
+        root.title("SC Seamless Banner Tool")
         root.geometry("1280x720")
         root.minsize(900, 520)
 

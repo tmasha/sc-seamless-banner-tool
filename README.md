@@ -1,4 +1,4 @@
-# SoundCloud Image Helper
+# SC Seamless Banner Tool
 
 A small desktop GUI for making a SoundCloud **header** and **profile picture** that line up
 without a seam: your logo sits in the profile-picture circle, and the background behind it
@@ -21,7 +21,7 @@ The profile picture is exactly the part of the header under the avatar, so the t
 
 ```bash
 pip install -r requirements.txt
-python3 soundcloud_image_helper.py
+python3 sc_seamless_banner_tool.py
 ```
 
 (Tkinter ships with Python on Windows and macOS. On Debian/Ubuntu install it with `sudo apt install python3-tk`.)
