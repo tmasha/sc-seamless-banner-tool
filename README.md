@@ -45,22 +45,31 @@ or it won't line up with the banner.
 - Tab: switch between background and logo
 - Ctrl+O: choose background · Ctrl+S: export
 
-### Logo effects
+### Effects
 
-The panel on the right styles the logo so it reads well over any background:
+The tabs on the right style the logo so it reads well over any background:
 
-- **Logo → Style**: *Invert what's behind* makes the logo show the inverse of the background
-  behind it. **Opacity** fades the logo.
-- **Outline**: a line around the logo's shape. Choose its **Colour**, **Thickness**,
-  **Softness** (blur) and **Opacity**.
+- **Logo**
+  - **Blend**: how the logo mixes with the background: Normal, Multiply, Screen, Overlay,
+    Soft light, Hard light, Darken, Lighten, Add, Difference, or *Invert what's behind*.
+  - **Colour**: keep the logo's own colours, or recolour it black, white or any colour.
+  - **Opacity**.
+- **Outline**: a line around the logo's shape, with **Colour**, **Thickness**, **Softness**
+  (blur) and **Opacity**.
 - **Glow**: a soft shadow around the logo (the same layered glow as the name on
-  [tmasha.github.io](https://tmasha.github.io)). Choose its **Colour**, **Size**, **Strength** and
-  **Drop** (how far it falls downwards).
-- **Colour**: *Auto* picks black around a light logo and white around a dark one; or choose
-  *Black*, *White*, or any colour with **Pick…**.
+  [tmasha.github.io](https://tmasha.github.io)), with **Colour**, **Blend** (Screen or Add
+  for a light glow), **Size**, **Strength** and **Drop** (how far it falls downwards).
+- **Background**: **Brightness**, **Contrast**, **Saturation** and **Blur**, to make the
+  logo stand out.
 
-Thickness and sizes are in banner pixels. Outline and glow carry across the edge of the profile
-picture into the banner, so it stays seamless.
+For colours, *Auto* picks black around a light logo and white around a dark one. **Pick…**
+(or clicking the colour square) opens a colour picker: choose any colour from the
+colour square and hue strip, type a hex or RGB value, use a preset or a recent colour,
+or use the **Eyedropper** to take a colour from the banner. The banner updates live
+while you pick; Cancel puts the old colour back.
+
+Sizes are in banner pixels. Outline, glow and background blur carry across the edge of
+the profile picture into the banner, so it stays seamless.
 
 ### Options
 

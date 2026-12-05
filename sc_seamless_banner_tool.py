@@ -22,13 +22,15 @@ import os
 from math import ceil, floor
 import sys
 import tkinter as tk
-from tkinter import colorchooser, filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 try:
-    from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageTk
+    from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageTk
 except ImportError:  # pragma: no cover - shown to the user at start-up
     sys.stderr.write("This program needs Pillow: pip install pillow\n")
     raise
+
+from colorpicker import ColorPicker
 
 # --- SoundCloud geometry (in banner pixels) ---------------------------------
 BANNER_W, BANNER_H = 2480, 520
@@ -76,6 +78,24 @@ def load_image(path):
     return img.convert("RGBA")
 
 
+# Blend modes: how the logo (or its glow) mixes with what is behind it.
+# "invert" ignores the logo's colours and shows the inverse of what's behind.
+BLEND_MODES = {
+    "Normal": "normal",
+    "Multiply": "multiply",
+    "Screen": "screen",
+    "Overlay": "overlay",
+    "Soft light": "soft_light",
+    "Hard light": "hard_light",
+    "Darken": "darker",
+    "Lighten": "lighter",
+    "Add": "add",
+    "Difference": "difference",
+    "Invert what's behind": "invert",
+}
+GLOW_BLENDS = ("Normal", "Screen", "Add", "Multiply", "Overlay", "Soft light")
+
+
 class Layer:
     """An image placed on the banner. x, y: top-left corner in banner pixels;
     scale: banner pixels per source pixel."""
@@ -87,29 +107,57 @@ class Layer:
         self.x = 0.0
         self.y = 0.0
         self.scale = 1.0
-        # Effects (used for the logo).
-        self.blend = "normal"        # "normal" or "invert" (inverts what's behind)
+        # Logo effects. Colour modes are "auto", "black", "white" or "custom"
+        # (then *_custom is used); *_rgb is the resolved colour, which the app
+        # sets before rendering.
+        self.blend = "normal"
         self.opacity = 1.0
-        # Colour modes: "auto", "black", "white" or "custom" (then *_custom is used);
-        # *_rgb is the resolved colour, set by the app before rendering.
+        self.tint_mode = "original"   # "original" keeps the logo's own colours
+        self.tint_custom = (255, 85, 0)
+        self.tint_rgb = None
         self.glow_on = False
         self.glow_mode = "auto"
         self.glow_custom = (255, 85, 0)
-        self.glow_size = 1.0         # scales the blur of every shadow
+        self.glow_blend = "normal"
+        self.glow_size = 1.0          # scales the blur of every shadow
         self.glow_strength = 1.0
-        self.glow_drop = 1.0         # scales how far the shadows fall downwards
+        self.glow_drop = 1.0          # scales how far the shadows fall downwards
         self.glow_rgb = (0, 0, 0)
         self.outline_on = False
         self.outline_mode = "auto"
         self.outline_custom = (255, 85, 0)
-        self.outline_width = 6.0     # banner pixels
-        self.outline_softness = 0.0  # banner pixels of blur on the outline
+        self.outline_width = 6.0      # banner pixels
+        self.outline_softness = 0.0   # banner pixels of blur on the outline
         self.outline_opacity = 1.0
         self.outline_rgb = (0, 0, 0)
+        # Image adjustments (used for the background).
+        self.brightness = 1.0
+        self.contrast = 1.0
+        self.saturation = 1.0
+        self.blur = 0.0               # banner pixels
 
     @property
     def has_effects(self):
         return self.glow_on or (self.outline_on and self.outline_width > 0)
+
+    @property
+    def has_adjustments(self):
+        return (self.brightness, self.contrast, self.saturation, self.blur) != (1.0, 1.0, 1.0, 0.0)
+
+    @property
+    def is_plain(self):
+        """Drawn as a straight copy: no effects, adjustments, tint or blending."""
+        return (not self.has_effects and not self.has_adjustments and self.tint_rgb is None
+                and self.blend == "normal" and self.opacity >= 0.999)
+
+    def look_key(self):
+        """Everything that changes how the layer looks (not where it is)."""
+        return (id(self.image), self.blend, self.opacity, self.tint_rgb,
+                self.glow_on, self.glow_rgb, self.glow_blend, self.glow_size,
+                self.glow_strength, self.glow_drop,
+                self.outline_on, self.outline_rgb, self.outline_width,
+                self.outline_softness, self.outline_opacity,
+                self.brightness, self.contrast, self.saturation, self.blur)
 
     def source_for(self, out_per_src):
         """A copy of the image shrunk by a power of two that still has at least
@@ -127,9 +175,9 @@ class Layer:
             level += 1
         return self._mips[level]
 
-    def effects_reach(self):
-        """How far the outline and glow reach past the logo, in banner pixels."""
-        reach = 0.0
+    def reach(self):
+        """How far effects and blur reach past the layer's edges, in banner pixels."""
+        reach = 1.5 * self.blur
         if self.outline_on:
             reach += self.outline_width + 1.5 * self.outline_softness
         if self.glow_on:
@@ -221,16 +269,16 @@ def _scale_alpha(mask, factor):
     return mask.point(lut)
 
 
-def _blur(mask, sigma, quick):
+def _blur(img, sigma, quick):
     """Gaussian blur. Large blurs run on a shrunk copy: a soft glow looks the
     same and it is many times faster. Quick (preview) shrinks further."""
     if sigma <= 0.3:
-        return mask
+        return img
     step = int(sigma / (2.5 if quick else 6.0))
     if step < 2:
-        return mask.filter(ImageFilter.GaussianBlur(sigma))
-    w, h = mask.size
-    small = mask.resize((max(1, w // step), max(1, h // step)), BILINEAR)
+        return img.filter(ImageFilter.GaussianBlur(sigma))
+    w, h = img.size
+    small = img.resize((max(1, w // step), max(1, h // step)), BILINEAR)
     small = small.filter(ImageFilter.GaussianBlur(sigma / step))
     return small.resize((w, h), BILINEAR)
 
@@ -252,9 +300,9 @@ def _grow(mask, radius):
     return mask
 
 
-def _solid(mask, rgb, factor):
+def _solid(mask, rgb, factor=1.0):
     """An RGBA image of colour `rgb` with `mask` (scaled by factor) as alpha."""
-    im = Image.new("RGBA", mask.size, rgb + (0,))
+    im = Image.new("RGBA", mask.size, tuple(rgb) + (0,))
     im.putalpha(_scale_alpha(mask, factor))
     return im
 
@@ -275,74 +323,186 @@ def _make_glow(alpha, layer, f, quick):
         # Stack the shadows: a over b = a + b * (1 - a).
         total = m if total is None else ImageChops.add(
             m, ImageChops.multiply(total, ImageChops.invert(m)))
-    glow = Image.new("RGBA", alpha.size, layer.glow_rgb + (0,))
-    glow.putalpha(total)
-    return glow
+    return _solid(total, layer.glow_rgb)
 
 
-def _composite_at(out, im, x, y):
-    """alpha_composite `im` onto `out` with its top-left at (x, y), clipped."""
+def _adjust(img, layer, f, quick):
+    """Apply brightness, contrast, saturation and blur to an RGBA image."""
+    if layer.blur > 0:
+        img = _blur(img, layer.blur * f / 2.0, quick)
+    if (layer.brightness, layer.contrast, layer.saturation) != (1.0, 1.0, 1.0):
+        alpha = img.getchannel("A")
+        rgb = img.convert("RGB")
+        if layer.brightness != 1.0:
+            rgb = ImageEnhance.Brightness(rgb).enhance(layer.brightness)
+        if layer.contrast != 1.0:
+            rgb = ImageEnhance.Contrast(rgb).enhance(layer.contrast)
+        if layer.saturation != 1.0:
+            rgb = ImageEnhance.Color(rgb).enhance(layer.saturation)
+        img = rgb.convert("RGBA")
+        img.putalpha(alpha)
+    return img
+
+
+_BLEND_OPS = {
+    "multiply": ImageChops.multiply,
+    "screen": ImageChops.screen,
+    "overlay": ImageChops.overlay,
+    "soft_light": ImageChops.soft_light,
+    "hard_light": ImageChops.hard_light,
+    "darker": ImageChops.darker,
+    "lighter": ImageChops.lighter,
+    "add": ImageChops.add,
+    "difference": ImageChops.difference,
+}
+
+
+def _blend_at(out, im, x, y, mode="normal"):
+    """Draw RGBA `im` onto `out` with its top-left at (x, y), clipped to `out`,
+    mixing colours with the blend `mode`. Modifies `out` in place."""
     x0, y0 = max(0, x), max(0, y)
     x1, y1 = min(out.width, x + im.width), min(out.height, y + im.height)
-    if x1 > x0 and y1 > y0:
-        out.alpha_composite(im, (x0, y0), (x0 - x, y0 - y, x1 - x, y1 - y))
+    if x1 <= x0 or y1 <= y0:
+        return
+    src_box = (x0 - x, y0 - y, x1 - x, y1 - y)
+    if mode == "normal":
+        out.alpha_composite(im, (x0, y0), src_box)
+        return
+    if src_box != (0, 0, im.width, im.height):
+        im = im.crop(src_box)
+    behind = out.crop((x0, y0, x1, y1))
+    base = behind.convert("RGB")
+    if mode == "invert":
+        mixed = ImageOps.invert(base)
+    else:
+        mixed = _BLEND_OPS[mode](base, im.convert("RGB"))
+    result = Image.composite(mixed, base, im.getchannel("A")).convert("RGBA")
+    result.putalpha(behind.getchannel("A"))
+    out.paste(result, (x0, y0))
+
+
+# Sprites are pre-rendered images of one layer: (image, x, y, blend mode),
+# with x, y in pixels of a grid whose (0, 0) sits at the layer's top-left.
+def layer_sprites(layer, f, gx, gy, resample, preview=False):
+    """Render a whole layer, with its effects, at f output pixels per banner
+    pixel. (gx, gy) is the banner position of grid pixel (0, 0); it must be
+    at or before the layer's top-left corner."""
+    m = int(ceil(layer.reach() * f)) + 2 if (layer.has_effects or layer.blur > 0) else 0
+    w = max(1, int(ceil((layer.x + layer.w - gx) * f)))
+    h = max(1, int(ceil((layer.y + layer.h - gy) * f)))
+    W, H = w + 2 * m, h + 2 * m
+    placed = _place(layer, (gx - m / f, gy - m / f, W / f, H / f), W, H, resample, preview)
+    if placed is None:
+        return []
+    piece, px, py = placed
+    if layer.has_adjustments:
+        canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        canvas.paste(piece, (px, py))
+        piece, px, py = _adjust(canvas, layer, f, preview), 0, 0
+    if layer.tint_rgb is not None:
+        piece = _solid(piece.getchannel("A"), layer.tint_rgb)
+    sprites = []
+    if layer.has_effects:
+        alpha = Image.new("L", (W, H), 0)
+        alpha.paste(piece.getchannel("A"), (px, py))
+        shape, outline = alpha, None
+        if layer.outline_on and layer.outline_width > 0:
+            outline = _grow(alpha, layer.outline_width * f)
+            if layer.outline_softness > 0:
+                outline = _blur(outline, layer.outline_softness * f / 2.0, preview)
+            shape = ImageChops.lighter(alpha, outline)
+        if layer.glow_on:
+            sprites.append((_make_glow(shape, layer, f, preview), -m, -m, layer.glow_blend))
+        if outline is not None:
+            sprites.append((_solid(outline, layer.outline_rgb,
+                                   layer.outline_opacity * layer.opacity), -m, -m, "normal"))
+    if layer.opacity < 0.999:
+        piece = piece.copy()
+        piece.putalpha(_scale_alpha(piece.getchannel("A"), layer.opacity))
+    sprites.append((piece, px - m, py - m, layer.blend))
+    return sprites
+
+
+def draw_sprites(out, sprites, x, y):
+    for im, sx, sy, mode in sprites:
+        _blend_at(out, im, x + sx, y + sy, mode)
 
 
 def render(layers, region, out_w, out_h, fill=(0, 0, 0, 0), resample=LANCZOS,
            preview=False, base=None):
     """Render the part `region` = (x, y, w, h) of the banner, in banner pixels,
     to an RGBA image of out_w x out_h (drawn over `base` if given), with each
-    layer's glow, opacity and blend style applied."""
+    layer's effects, adjustments and blend mode applied."""
     rx, ry, rw, rh = region
     f = out_w / rw
     out = base if base is not None else Image.new("RGBA", (out_w, out_h), fill)
     for layer in layers:
         if layer is None:
             continue
-        if layer.has_effects:
-            # Include the parts of the logo just outside the region, so their
-            # outline and glow still reach into it (keeps the avatar seamless).
-            m = int(ceil(layer.effects_reach() * f)) + 2
-            padded = (rx - m / f, ry - m / f, rw + 2 * m / f, rh + 2 * m / f)
-            placed = _place(layer, padded, out_w + 2 * m, out_h + 2 * m, resample, preview)
-            if placed is None:
-                continue
-            piece, px, py = placed
-            px, py = px - m, py - m
-            alpha = Image.new("L", (piece.width + 2 * m, piece.height + 2 * m), 0)
-            alpha.paste(piece.getchannel("A"), (m, m))
-            shape, outline = alpha, None
-            if layer.outline_on and layer.outline_width > 0:
-                outline = _grow(alpha, layer.outline_width * f)
-                if layer.outline_softness > 0:
-                    outline = _blur(outline, layer.outline_softness * f / 2.0, preview)
-                shape = ImageChops.lighter(alpha, outline)
-            if layer.glow_on:
-                _composite_at(out, _make_glow(shape, layer, f, preview), px - m, py - m)
-            if outline is not None:
-                _composite_at(out, _solid(outline, layer.outline_rgb,
-                                          layer.outline_opacity * layer.opacity), px - m, py - m)
-        else:
+        if layer.is_plain or (not layer.has_effects and layer.blur == 0
+                              and layer.tint_rgb is None and layer.blend == "normal"):
+            # Only the part inside the region is resampled (fast for big images).
             placed = _place(layer, region, out_w, out_h, resample, preview)
             if placed is None:
                 continue
             piece, px, py = placed
-        alpha = _scale_alpha(piece.getchannel("A"), layer.opacity)
-        if layer.blend == "invert":
-            # Show the inverse of whatever is behind, in the logo's shape.
-            x0, y0 = max(0, px), max(0, py)
-            x1, y1 = min(out_w, px + piece.width), min(out_h, py + piece.height)
-            if x1 <= x0 or y1 <= y0:
-                continue
-            behind = out.crop((x0, y0, x1, y1))
-            inverted = ImageOps.invert(behind.convert("RGB")).convert("RGBA")
-            inverted.putalpha(behind.getchannel("A"))
-            mask = alpha.crop((x0 - px, y0 - py, x1 - px, y1 - py))
-            out.paste(Image.composite(inverted, behind, mask), (x0, y0))
-        else:
-            piece.putalpha(alpha)
-            _composite_at(out, piece, px, py)
+            if layer.has_adjustments:
+                piece = _adjust(piece, layer, f, preview)
+            if layer.opacity < 0.999:
+                piece.putalpha(_scale_alpha(piece.getchannel("A"), layer.opacity))
+            _blend_at(out, piece, px, py)
+            continue
+        # Line the layer's grid up with the output's pixels, so the banner and
+        # the profile picture match exactly.
+        ix, iy = floor((layer.x - rx) * f + 1e-6), floor((layer.y - ry) * f + 1e-6)
+        if layer.w * layer.h * f * f > 3 * out_w * out_h:
+            # A very large layer (a zoomed-in background): render only what is
+            # needed, plus a margin for its blur.
+            m = int(ceil(layer.reach() * f)) + 2
+            ix, iy = max(ix, -m), max(iy, -m)
+            clipped = _clip_layer(layer, rx + ix / f, ry + iy / f,
+                                  rx + (out_w + m) / f, ry + (out_h + m) / f)
+            draw_sprites(out, layer_sprites(clipped, f, rx + ix / f, ry + iy / f,
+                                            resample, preview), ix, iy)
+            continue
+        draw_sprites(out, layer_sprites(layer, f, rx + ix / f, ry + iy / f, resample, preview),
+                     ix, iy)
     return out
+
+
+class _Clipped:
+    """A view of part of a layer, for rendering only that part. Behaves like
+    the layer, but its position and size are those of the part."""
+
+    def __init__(self, layer, x0, y0, x1, y1):
+        self._layer = layer
+        s = layer.scale
+        # Source pixel box covering the banner box, snapped outwards.
+        sx0 = max(0, int(floor((x0 - layer.x) / s)))
+        sy0 = max(0, int(floor((y0 - layer.y) / s)))
+        sx1 = min(layer.image.width, int(ceil((x1 - layer.x) / s)))
+        sy1 = min(layer.image.height, int(ceil((y1 - layer.y) / s)))
+        self.image = layer.image.crop((sx0, sy0, max(sx0 + 1, sx1), max(sy0 + 1, sy1)))
+        self.x = layer.x + sx0 * s
+        self.y = layer.y + sy0 * s
+
+    def __getattr__(self, name):
+        return getattr(self._layer, name)
+
+    @property
+    def w(self):
+        return self.image.width * self._layer.scale
+
+    @property
+    def h(self):
+        return self.image.height * self._layer.scale
+
+    def source_for(self, out_per_src):
+        return self.image
+
+
+def _clip_layer(layer, x0, y0, x1, y1):
+    return _Clipped(layer, x0, y0, x1, y1)
 
 
 def checkerboard(w, h, size=12):
@@ -387,6 +547,12 @@ class App:
         # Logo effects.
         self.fx_style = tk.StringVar(value="Normal")
         self.fx_opacity = tk.DoubleVar(value=100.0)
+        self.fx_tint = tk.StringVar(value="Original")
+        self.fx_glow_blend = tk.StringVar(value="Normal")
+        self.bg_brightness = tk.DoubleVar(value=100.0)
+        self.bg_contrast = tk.DoubleVar(value=100.0)
+        self.bg_saturation = tk.DoubleVar(value=100.0)
+        self.bg_blur = tk.DoubleVar(value=0.0)
         self.fx_glow_on = tk.BooleanVar(value=False)
         self.fx_glow_color = tk.StringVar(value="Auto")
         self.fx_glow_size = tk.DoubleVar(value=100.0)
@@ -397,7 +563,12 @@ class App:
         self.fx_outline_width = tk.DoubleVar(value=6.0)
         self.fx_outline_softness = tk.DoubleVar(value=0.0)
         self.fx_outline_opacity = tk.DoubleVar(value=100.0)
-        self.custom_colors = {"glow": (255, 85, 0), "outline": (255, 85, 0)}
+        self.custom_colors = {"glow": (255, 85, 0), "outline": (255, 85, 0),
+                              "tint": (255, 85, 0)}
+        self._eyedrop = None        # callback while the eyedropper is active
+        self._shown = None          # the image currently on the canvas
+        self._bg_sprites = (None, None)    # (key, sprites) of the background at view scale
+        self._logo_sprites = (None, None)  # (key, sprites) of the logo at view scale
 
         self._build_ui()
         self._update_controls()
@@ -499,13 +670,15 @@ class App:
     def _build_effects_panel(self):
         panel = ttk.Frame(self.root, padding=(6, 0, 8, 6))
         panel.pack(side=tk.RIGHT, fill=tk.Y)
-        self.fx_widgets = []
+        self.logo_widgets = []      # enabled once there is a logo
+        self.bg_widgets = []        # enabled once there is a background
         self.swatches = {}
 
-        def slider(parent, text, var, lo, hi, unit=""):
+        def slider(parent, text, var, lo, hi, unit="", group=None, on_change=None):
+            group = self.logo_widgets if group is None else group
             row = ttk.Frame(parent)
             row.pack(fill=tk.X, pady=1)
-            ttk.Label(row, text=text, width=9).pack(side=tk.LEFT)
+            ttk.Label(row, text=text, width=10).pack(side=tk.LEFT)
             value = ttk.Label(row, width=6, anchor="e")
             value.pack(side=tk.RIGHT)
 
@@ -513,90 +686,140 @@ class App:
                 value.config(text=f"{var.get():.0f}{unit}")
 
             scale = ttk.Scale(row, from_=lo, to=hi, variable=var, length=130,
-                              command=lambda _v: self._on_fx(fast=True))
+                              command=lambda _v: (on_change or self._on_fx)(fast=True))
             scale.pack(side=tk.LEFT, fill=tk.X, expand=True)
             var.trace_add("write", show)
             show()
-            self.fx_widgets.append(scale)
+            group.append(scale)
 
-        def color_row(parent, key, var):
+        def combo(parent, text, var, values, width=18):
             row = ttk.Frame(parent)
-            row.pack(fill=tk.X, pady=(2, 3))
-            ttk.Label(row, text="Colour", width=9).pack(side=tk.LEFT)
-            combo = ttk.Combobox(row, textvariable=var, width=9, state="readonly",
-                                 values=("Auto", "Black", "White", "Custom"))
-            combo.pack(side=tk.LEFT)
-            combo.bind("<<ComboboxSelected>>", lambda e: self._on_fx())
-            self.fx_widgets.append(combo)
+            row.pack(fill=tk.X, pady=(1, 3))
+            ttk.Label(row, text=text, width=10).pack(side=tk.LEFT)
+            box = ttk.Combobox(row, textvariable=var, width=width, state="readonly",
+                               values=values)
+            box.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            box.bind("<<ComboboxSelected>>", lambda e: self._on_fx())
+            self.logo_widgets.append(box)
+            return row
+
+        def color_row(parent, key, var, values=("Auto", "Black", "White", "Custom")):
+            row = ttk.Frame(parent)
+            row.pack(fill=tk.X, pady=(1, 3))
+            ttk.Label(row, text="Colour", width=10).pack(side=tk.LEFT)
+            box = ttk.Combobox(row, textvariable=var, width=9, state="readonly", values=values)
+            box.pack(side=tk.LEFT)
+            box.bind("<<ComboboxSelected>>", lambda e: self._on_fx())
+            self.logo_widgets.append(box)
             swatch = tk.Label(row, width=3, relief="solid", borderwidth=1, cursor="hand2",
                               background="#000000")
             swatch.pack(side=tk.LEFT, padx=6, ipady=1)
             swatch.bind("<Button-1>", lambda e: self._pick_color(key, var))
             self.swatches[key] = swatch
-            ttk.Button(row, text="Pick…", width=5,
-                       command=lambda: self._pick_color(key, var)).pack(side=tk.LEFT)
+            btn = ttk.Button(row, text="Pick…", width=6,
+                             command=lambda: self._pick_color(key, var))
+            btn.pack(side=tk.LEFT)
+            self.logo_widgets.append(btn)
 
         def check(parent, text, var):
             cb = ttk.Checkbutton(parent, text=text, variable=var, command=self._on_fx)
-            cb.pack(anchor="w", pady=(0, 2))
-            self.fx_widgets.append(cb)
+            cb.pack(anchor="w", pady=(0, 3))
+            self.logo_widgets.append(cb)
 
-        box = ttk.LabelFrame(panel, text=" Logo ", padding=6)
-        box.pack(fill=tk.X, pady=(0, 6))
-        row = ttk.Frame(box)
-        row.pack(fill=tk.X, pady=(0, 2))
-        ttk.Label(row, text="Style", width=9).pack(side=tk.LEFT)
-        combo = ttk.Combobox(row, textvariable=self.fx_style, width=20, state="readonly",
-                             values=("Normal", "Invert what's behind"))
-        combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        combo.bind("<<ComboboxSelected>>", lambda e: self._on_fx())
-        self.fx_widgets.append(combo)
-        slider(box, "Opacity", self.fx_opacity, 0, 100, "%")
+        def note(parent, text):
+            ttk.Label(parent, text=text, foreground="#555555", wraplength=260,
+                      justify="left").pack(fill=tk.X, pady=(8, 0))
 
-        box = ttk.LabelFrame(panel, text=" Outline ", padding=6)
-        box.pack(fill=tk.X, pady=(0, 6))
-        check(box, "Outline", self.fx_outline_on)
-        color_row(box, "outline", self.fx_outline_color)
-        slider(box, "Thickness", self.fx_outline_width, 1, 60, " px")
-        slider(box, "Softness", self.fx_outline_softness, 0, 40, " px")
-        slider(box, "Opacity", self.fx_outline_opacity, 0, 100, "%")
+        tabs = ttk.Notebook(panel)
+        tabs.pack(fill=tk.BOTH, expand=True)
 
-        box = ttk.LabelFrame(panel, text=" Glow ", padding=6)
-        box.pack(fill=tk.X, pady=(0, 6))
-        check(box, "Glow", self.fx_glow_on)
-        color_row(box, "glow", self.fx_glow_color)
-        slider(box, "Size", self.fx_glow_size, 10, 400, "%")
-        slider(box, "Strength", self.fx_glow_strength, 0, 200, "%")
-        slider(box, "Drop", self.fx_glow_drop, 0, 400, "%")
+        tab = ttk.Frame(tabs, padding=8)
+        tabs.add(tab, text="Logo")
+        combo(tab, "Blend", self.fx_style, list(BLEND_MODES))
+        color_row(tab, "tint", self.fx_tint, ("Original", "Black", "White", "Custom"))
+        slider(tab, "Opacity", self.fx_opacity, 0, 100, "%")
+        note(tab, "Blend modes mix the logo with the background: Screen and Lighten "
+                  "only brighten, Multiply and Darken only darken, Overlay and Soft "
+                  "light add contrast, Difference and Invert show the background in "
+                  "reverse. Colour recolours the whole logo.")
 
-        reset = ttk.Button(panel, text="Reset effects", command=self._reset_fx)
-        reset.pack(fill=tk.X)
-        self.fx_widgets.append(reset)
-        ttk.Label(panel, wraplength=250, foreground="#555555", justify="left",
-                  text="Thickness and sizes are in banner pixels. Auto colours pick "
-                       "black or white, whichever stands out against the logo.").pack(
-            fill=tk.X, pady=(8, 0))
+        tab = ttk.Frame(tabs, padding=8)
+        tabs.add(tab, text="Outline")
+        check(tab, "Outline", self.fx_outline_on)
+        color_row(tab, "outline", self.fx_outline_color)
+        slider(tab, "Thickness", self.fx_outline_width, 1, 60, " px")
+        slider(tab, "Softness", self.fx_outline_softness, 0, 40, " px")
+        slider(tab, "Opacity", self.fx_outline_opacity, 0, 100, "%")
+
+        tab = ttk.Frame(tabs, padding=8)
+        tabs.add(tab, text="Glow")
+        check(tab, "Glow", self.fx_glow_on)
+        color_row(tab, "glow", self.fx_glow_color)
+        combo(tab, "Blend", self.fx_glow_blend, GLOW_BLENDS)
+        slider(tab, "Size", self.fx_glow_size, 10, 400, "%")
+        slider(tab, "Strength", self.fx_glow_strength, 0, 200, "%")
+        slider(tab, "Drop", self.fx_glow_drop, 0, 400, "%")
+        note(tab, "Auto colours pick black or white, whichever stands out against the "
+                  "logo. For a light glow on a dark background try Screen or Add.")
+
+        tab = ttk.Frame(tabs, padding=8)
+        tabs.add(tab, text="Background")
+        for text, var, hi in (("Brightness", self.bg_brightness, 200),
+                              ("Contrast", self.bg_contrast, 200),
+                              ("Saturation", self.bg_saturation, 200)):
+            slider(tab, text, var, 0, hi, "%", group=self.bg_widgets, on_change=self._on_bg_fx)
+        slider(tab, "Blur", self.bg_blur, 0, 40, " px", group=self.bg_widgets,
+               on_change=self._on_bg_fx)
+        note(tab, "Darken, desaturate or blur the background so the logo stands out.")
+
+        reset = ttk.Button(panel, text="Reset all effects", command=self._reset_fx)
+        reset.pack(fill=tk.X, pady=(6, 0))
+        self.bg_widgets.append(reset)
+        ttk.Label(panel, text="Sizes are in banner pixels.", foreground="#555555").pack(
+            anchor="w", pady=(4, 0))
 
     def _pick_color(self, key, var):
         if not self.logo:
             return
-        start = "#%02x%02x%02x" % self.custom_colors[key]
-        rgb, _hex = colorchooser.askcolor(color=start, title=f"{key.title()} colour",
-                                          parent=self.root)
-        if rgb:
-            self.custom_colors[key] = tuple(int(round(v)) for v in rgb)
+        before_mode, before_rgb = var.get(), self.custom_colors[key]
+        start = getattr(self.logo, key + "_rgb") or before_rgb
+
+        def live(rgb):
+            self.custom_colors[key] = tuple(rgb)
             var.set("Custom")
-            self._on_fx()
+            self._on_fx(fast=True)
+
+        picker = ColorPicker(self.root, initial=start, title=f"{key.title()} colour",
+                             on_change=live, eyedropper=self._start_eyedropper)
+        rgb = picker.show()
+        self._eyedrop = None
+        self.canvas.config(cursor="fleur")
+        if rgb is None:     # cancelled: put back what was there
+            self.custom_colors[key] = before_rgb
+            var.set(before_mode)
+        else:
+            self.custom_colors[key] = tuple(rgb)
+            var.set("Custom")
+        self._on_fx()
+
+    def _start_eyedropper(self, callback):
+        """Sample the next click on the canvas and pass its colour to callback."""
+        self._eyedrop = callback
+        self.canvas.config(cursor="crosshair")
 
     def _reset_fx(self):
         for var, value in ((self.fx_style, "Normal"), (self.fx_opacity, 100.0),
+                           (self.fx_tint, "Original"), (self.fx_glow_blend, "Normal"),
                            (self.fx_glow_on, False), (self.fx_glow_color, "Auto"),
                            (self.fx_glow_size, 100.0), (self.fx_glow_strength, 100.0),
                            (self.fx_glow_drop, 100.0), (self.fx_outline_on, False),
                            (self.fx_outline_color, "Auto"), (self.fx_outline_width, 6.0),
-                           (self.fx_outline_softness, 0.0), (self.fx_outline_opacity, 100.0)):
+                           (self.fx_outline_softness, 0.0), (self.fx_outline_opacity, 100.0),
+                           (self.bg_brightness, 100.0), (self.bg_contrast, 100.0),
+                           (self.bg_saturation, 100.0), (self.bg_blur, 0.0)):
             var.set(value)
         self._on_fx()
+        self._on_bg_fx()
 
     def _update_controls(self):
         if self.background is None:
@@ -612,11 +835,12 @@ class App:
                              state=tk.NORMAL if self.background else tk.DISABLED)
         self.rb_bg.config(state=tk.NORMAL if self.background else tk.DISABLED)
         self.rb_logo.config(state=tk.NORMAL if self.logo else tk.DISABLED)
-        for w in self.fx_widgets:
-            if isinstance(w, ttk.Combobox):
-                w.config(state="readonly" if self.logo else tk.DISABLED)
-            else:
-                w.state(["!disabled"] if self.logo else ["disabled"])
+        for group, enabled in ((self.logo_widgets, self.logo), (self.bg_widgets, self.background)):
+            for w in group:
+                if isinstance(w, ttk.Combobox):
+                    w.config(state="readonly" if enabled else tk.DISABLED)
+                else:
+                    w.state(["!disabled"] if enabled else ["disabled"])
 
         for w in self.fit_frame.winfo_children():
             w.destroy()
@@ -668,6 +892,7 @@ class App:
         layer = Layer("Background", img, path)
         layer.fit((0, 0, BANNER_W, BANNER_H), cover=True)
         self.background = layer
+        self._apply_bg_fx()
         self.active = layer
         self.layer_choice.set("background")
         self._update_controls()
@@ -712,8 +937,11 @@ class App:
         logo = self.logo
         if not logo:
             return
-        logo.blend = "invert" if self.fx_style.get().startswith("Invert") else "normal"
+        logo.blend = BLEND_MODES.get(self.fx_style.get(), "normal")
         logo.opacity = self.fx_opacity.get() / 100.0
+        logo.tint_mode = self.fx_tint.get().lower()
+        logo.tint_custom = self.custom_colors["tint"]
+        logo.glow_blend = BLEND_MODES.get(self.fx_glow_blend.get(), "normal")
         logo.glow_on = self.fx_glow_on.get()
         logo.glow_mode = self.fx_glow_color.get().lower()
         logo.glow_custom = self.custom_colors["glow"]
@@ -727,6 +955,21 @@ class App:
         logo.outline_softness = self.fx_outline_softness.get()
         logo.outline_opacity = self.fx_outline_opacity.get() / 100.0
 
+    def _apply_bg_fx(self):
+        bg = self.background
+        if bg:
+            bg.brightness = self.bg_brightness.get() / 100.0
+            bg.contrast = self.bg_contrast.get() / 100.0
+            bg.saturation = self.bg_saturation.get() / 100.0
+            bg.blur = self.bg_blur.get()
+
+    def _on_bg_fx(self, fast=False):
+        self._apply_bg_fx()
+        if fast:
+            self._fast = True
+            self._schedule_sharp()
+        self.request_redraw()
+
     def _on_fx(self, fast=False):
         self._apply_fx()
         if fast:
@@ -735,25 +978,31 @@ class App:
         self.request_redraw()
 
     def _resolve_colors(self):
-        """Work out the glow and outline colours. Auto uses black around a light
-        logo and white around a dark one, so the logo stands out. It is worked
-        out once for the whole image, so the banner and avatar always match."""
+        """Work out the logo, glow and outline colours. Auto uses black around a
+        light logo and white around a dark one, so the logo stands out. It is
+        worked out once for the whole image, so the banner and avatar match."""
         logo = self.logo
         if not logo:
             return
+        fixed = {"black": (0, 0, 0), "white": (255, 255, 255)}
+        logo.tint_rgb = (logo.tint_custom if logo.tint_mode == "custom"
+                         else fixed.get(logo.tint_mode))
+        self.swatches["tint"].config(
+            background="#%02x%02x%02x" % (logo.tint_rgb or self.custom_colors["tint"]))
         auto = None
         for key in ("glow", "outline"):
             mode = getattr(logo, key + "_mode")
-            if mode == "black":
-                rgb = (0, 0, 0)
-            elif mode == "white":
-                rgb = (255, 255, 255)
+            if mode in fixed:
+                rgb = fixed[mode]
             elif mode == "custom":
                 rgb = getattr(logo, key + "_custom")
             else:
                 if auto is None:
-                    if logo.blend == "invert" and self.background:
+                    if logo.blend in ("invert", "difference") and self.background:
                         visible = 255 - self._luminance_behind(logo)
+                    elif logo.tint_rgb is not None:
+                        r, g, b = logo.tint_rgb
+                        visible = 0.299 * r + 0.587 * g + 0.114 * b
                     else:
                         visible = logo.mean_luminance()
                     auto = (0, 0, 0) if visible >= 128 else (255, 255, 255)
@@ -915,21 +1164,25 @@ class App:
         fx1, fy1 = self.to_screen(BANNER_W, BANNER_H)
         frame_box = (int(round(fx0)), int(round(fy0)), int(round(fx1)), int(round(fy1)))
 
-        # Checkerboard + background, cached: dragging the logo reuses it.
+        # The background and the logo are each rendered once, with their
+        # effects, at the view scale ("sprites"); moving one only redraws them
+        # at a new position. Checkerboard + background is cached as well, so
+        # dragging the logo does not touch the background at all.
+        f = self.view_scale
         bg = self.background
-        bg_key = (cw, ch, region, resample, id(bg), bg and (bg.x, bg.y, bg.scale))
+        bg_key = (cw, ch, resample, bg and (bg.look_key(), bg.x, bg.y, bg.scale, f))
         if self._bg_cache is None or self._bg_cache[0] != bg_key:
             if self._checker is None or self._checker.size != (cw, ch):
                 self._checker = checkerboard(cw, ch)
             base = self._checker.copy()
             if bg:
-                render([bg], region, cw, ch, resample=resample, preview=True, base=base)
+                self._draw_layer(base, bg, "_bg_sprites", region, resample)
             self._bg_cache = (bg_key, base)
         img = self._bg_cache[1].copy()
 
         show_logo = self.logo and (self.logo_in_banner.get() or not preview)
         if show_logo:
-            render([self.logo], region, cw, ch, resample=resample, preview=True, base=img)
+            self._draw_layer(img, self.logo, "_logo_sprites", region, resample)
 
         if preview and self.logo:
             # Show the profile picture as SoundCloud does: a circle over the banner.
@@ -955,6 +1208,7 @@ class App:
             self._shade = (shade_key, shade)
         img.alpha_composite(self._shade[1])
 
+        self._shown = img
         # Reuse the canvas photo when the size is unchanged (much cheaper).
         if self._photo is not None and (self._photo.width(), self._photo.height()) == (cw, ch):
             self._photo.paste(img)
@@ -994,6 +1248,22 @@ class App:
             c.create_text(cw / 2, ch / 2, fill="#dddddd", font=("TkDefaultFont", 14),
                           text="Choose a background image to start  (Ctrl+O)")
 
+    def _draw_layer(self, img, layer, cache_attr, region, resample):
+        """Draw a layer onto the view image, from cached sprites when it fits."""
+        f = self.view_scale
+        cw, ch = img.size
+        if layer.w * layer.h * f * f > 6 * cw * ch:
+            # Much bigger than the view (zoomed right in): draw only what shows.
+            render([layer], region, cw, ch, resample=resample, preview=True, base=img)
+            return
+        key = (resample, layer.look_key(), layer.scale, f)
+        cached_key, sprites = getattr(self, cache_attr)
+        if cached_key != key:
+            sprites = layer_sprites(layer, f, layer.x, layer.y, resample, preview=True)
+            setattr(self, cache_attr, (key, sprites))
+        sx, sy = self.to_screen(layer.x, layer.y)
+        draw_sprites(img, sprites, int(round(sx)), int(round(sy)))
+
     # ------------------------------------------------------------- mouse --
     def _handle_at(self, sx, sy):
         a = self.active
@@ -1008,6 +1278,8 @@ class App:
         return None
 
     def _on_hover(self, event):
+        if self._eyedrop:
+            return
         handle = self._handle_at(event.x, event.y)
         cursors = {"nw": "top_left_corner", "se": "bottom_right_corner",
                    "ne": "top_right_corner", "sw": "bottom_left_corner"}
@@ -1015,6 +1287,14 @@ class App:
 
     def _on_press(self, event):
         self.canvas.focus_set()
+        if self._eyedrop:
+            callback, self._eyedrop = self._eyedrop, None
+            self.canvas.config(cursor="fleur")
+            rgb = None
+            if self._shown and 0 <= event.x < self._shown.width and 0 <= event.y < self._shown.height:
+                rgb = self._shown.getpixel((event.x, event.y))[:3]
+            callback(rgb)
+            return
         if not self.active:
             return
         handle = self._handle_at(event.x, event.y)
@@ -1037,7 +1317,7 @@ class App:
         self._fast = True
 
     def _on_motion(self, event):
-        if not self.drag or not self.active:
+        if self._eyedrop or not self.drag or not self.active:
             return
         a = self.active
         bx, by = self.to_banner(event.x, event.y)
